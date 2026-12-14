@@ -118,12 +118,22 @@ placeholders, such as `${metadata.name}`, before calling `Generate` (it should b
 A `score.SubValue` holds either:
 
 - `Value`: a plain value. Values that aren't strings are encoded as JSON.
-- `Secret`: a secret. Only `score.SecretTypeDirect` is supported for now, with the secret value in
-  `SecretRef.Value`.
+- `Secret`: a secret, either:
+  - `score.SecretTypeGCPSM`: a reference to an existing Secret Manager secret version, with
+    `SecretRef.Ref` set to `projects/PROJECT/secrets/SECRET/versions/VERSION`, or
+    `projects/PROJECT/secrets/SECRET` for the latest version.
+  - `score.SecretTypeDirect`: the secret value in `SecretRef.Value`.
 
-A variable that uses at least one secret placeholder is stored in Secret Manager as a whole and
-referenced from the manifest. Other variables are set as plain values. Files are always stored in
-Secret Manager, so a file must use at least one secret placeholder (see [Limitations](#limitations)).
+A variable or file whose whole value is one `gcpsm` placeholder, such as
+`DATABASE_URL: ${resources.db.uri}`, references that secret version from the manifest. Cloud Run can
+only reference a whole secret, so a `gcpsm` placeholder can't be combined with other text or
+placeholders. To use a composite value such as a connection string, have the resource output it as a
+single secret, or pass the parts as separate variables and assemble them in the container.
+
+A variable that uses at least one direct secret placeholder is stored in Secret Manager as a whole and
+referenced from the manifest. Other variables are set as plain values. Files are always mounted from
+Secret Manager, so a file must use a `gcpsm` placeholder or at least one direct secret placeholder (see
+[Limitations](#limitations)).
 
 ### Service name
 

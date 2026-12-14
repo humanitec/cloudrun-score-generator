@@ -56,6 +56,9 @@ func TestEnvVar(t *testing.T) {
 		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
 		"resources.db.ref":      {Secret: &score.SecretRef{Type: "gsm", Ref: "projects/1/secrets/db/versions/3"}},
 		"resources.db.nil":      {Secret: &score.SecretRef{Type: score.SecretTypeDirect}},
+		"resources.db.uri":      {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/my-project/secrets/db-uri/versions/3"}},
+		"resources.db.latest":   {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/my-project/secrets/db-uri"}},
+		"resources.db.badref":   {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "db-uri"}},
 	}
 	builderFor := func(variables score.ContainerVariables, secrets SecretSaver) *k8sBuilder {
 		return newK8sBuilder(score.Workload{
@@ -107,6 +110,27 @@ func TestEnvVar(t *testing.T) {
 		assert.Equal(t, map[string]string{wantName: "pg://s3cr3t@db.example.com:5432"}, saver.saved)
 	})
 
+	t.Run("a gcpsm secret reference is referenced as is", func(t *testing.T) {
+		saver := newFakeSecretSaver()
+		env, err := builderFor(score.ContainerVariables{
+			"DATABASE_URL": "${resources.db.uri}",
+			"LATEST_URL":   "${resources.db.latest}",
+		}, saver).EnvVar(t.Context(), "main")
+		require.NoError(t, err)
+		assert.Equal(t, []corev1.EnvVar{
+			{Name: "DATABASE_URL", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "projects/my-project/secrets/db-uri"},
+				Key:                  "3",
+			}}},
+			// No version in the reference.
+			{Name: "LATEST_URL", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "projects/my-project/secrets/db-uri"},
+				Key:                  "latest",
+			}}},
+		}, env)
+		assert.Empty(t, saver.saved)
+	})
+
 	t.Run("errors", func(t *testing.T) {
 		saveErr := errors.New("permission denied")
 		testCases := []struct {
@@ -115,12 +139,29 @@ func TestEnvVar(t *testing.T) {
 			saveErr     error
 			wantErrText string
 		}{
-			{name: "unsupported secret type", value: "${resources.db.ref}", wantErrText: `resolving placeholder ${resources.db.ref} in secret with name V: unsupported secret type "gsm"`},
+			{name: "unsupported secret type", value: "${resources.db.ref}", wantErrText: `resolving placeholder ${resources.db.ref} in secret with name V: unsupported secret type "gsm": Cloud Run only supports "gcpsm" and "direct" secrets`},
 			{name: "nil secret", value: "${resources.db.nil}", wantErrText: "resolving placeholder ${resources.db.nil} in secret with name V: direct secret has no value"},
 			{name: "not a resource placeholder", value: "${container.image}", wantErrText: `invalid placeholder: must start with "resources", got "container.image"`},
 			{name: "missing substitution", value: "${resources.nope.x}", wantErrText: `resolving placeholder "resources.nope.x": no substitution found`},
 			{name: "incomplete placeholder", value: "${resources.db.host", wantErrText: "resolving variable V in container main: incomplete placeholder"},
 			{name: "saving fails", value: "${resources.db.password}", saveErr: saveErr, wantErrText: "saving secret to google secret manager"},
+			{
+				name:  "gcpsm reference in a composite value",
+				value: "postgresql://${resources.db.host}/${resources.db.uri}",
+				wantErrText: "cloud run can only reference a whole secret: the entire variable value must be a secret reference, " +
+					"got: postgresql://${resources.db.host}/${resources.db.uri}",
+			},
+			{
+				name:        "gcpsm reference with surrounding text",
+				value:       "Bearer ${resources.db.uri}",
+				wantErrText: "cloud run can only reference a whole secret: the entire variable value must be a secret reference, got: Bearer ${resources.db.uri}",
+			},
+			{
+				name:  "invalid gcpsm reference",
+				value: "${resources.db.badref}",
+				wantErrText: `resolving variable V in container main: resolving placeholder ${resources.db.badref}: ` +
+					`invalid secret reference "db-uri": want projects/PROJECT/secrets/SECRET[/versions/VERSION]`,
+			},
 		}
 		for _, testCase := range testCases {
 			t.Run(testCase.name, func(t *testing.T) {
@@ -142,6 +183,8 @@ func TestContainerFiles(t *testing.T) {
 		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
 		"resources.db.ref":      {Secret: &score.SecretRef{Type: "gsm", Ref: "projects/1/secrets/db/versions/3"}},
 		"resources.db.nil":      {Secret: &score.SecretRef{Type: score.SecretTypeDirect}},
+		"resources.db.cert":     {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/my-project/secrets/db-cert/versions/2"}},
+		"resources.db.badref":   {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "db-cert"}},
 	}
 	builderFor := func(files score.ContainerFiles, secrets SecretSaver) *k8sBuilder {
 		return newK8sBuilder(score.Workload{
@@ -197,6 +240,22 @@ func TestContainerFiles(t *testing.T) {
 		assert.Equal(t, configVolume.Name, byMountPath["/etc/app"].Name)
 	})
 
+	t.Run("a gcpsm secret reference is mounted as is", func(t *testing.T) {
+		saver := newFakeSecretSaver()
+		mounts, volumes, err := builderFor(score.ContainerFiles{
+			"/etc/tls/ca.pem": {Content: new("${resources.db.cert}"), Mode: new("0444")},
+		}, saver).ContainerFiles(t.Context())
+		require.NoError(t, err)
+		assert.Empty(t, saver.saved)
+
+		require.Len(t, volumes, 1)
+		assert.Equal(t, &corev1.SecretVolumeSource{
+			SecretName: "projects/my-project/secrets/db-cert",
+			Items:      []corev1.KeyToPath{{Key: "2", Path: "ca.pem", Mode: new(int32(0o444))}},
+		}, volumes[0].Secret)
+		assert.Equal(t, []corev1.VolumeMount{{Name: volumes[0].Name, ReadOnly: true, MountPath: "/etc/tls"}}, mounts["main"])
+	})
+
 	t.Run("errors", func(t *testing.T) {
 		saveErr := errors.New("permission denied")
 		testCases := []struct {
@@ -226,12 +285,22 @@ func TestContainerFiles(t *testing.T) {
 			{
 				name:        "unsupported secret type",
 				files:       score.ContainerFiles{"/etc/app/f": {Content: new("${resources.db.ref}")}},
-				wantErrText: `resolving placeholder ${resources.db.ref}: unsupported secret type "gsm"`,
+				wantErrText: `resolving placeholder ${resources.db.ref}: unsupported secret type "gsm": Cloud Run only supports "gcpsm" and "direct" secrets`,
 			},
 			{
 				name:        "nil secret",
 				files:       score.ContainerFiles{"/etc/app/f": {Content: new("${resources.db.nil}")}},
 				wantErrText: "resolving placeholder ${resources.db.nil}: direct secret has no value",
+			},
+			{
+				name:        "gcpsm reference in a composite file",
+				files:       score.ContainerFiles{"/etc/app/f": {Content: new("cert: ${resources.db.cert}")}},
+				wantErrText: "cloud run can only reference a whole secret: the entire file content must be a secret reference",
+			},
+			{
+				name:        "invalid gcpsm reference",
+				files:       score.ContainerFiles{"/etc/app/f": {Content: new("${resources.db.badref}")}},
+				wantErrText: `file /etc/app/f: invalid secret reference "db-cert": want projects/PROJECT/secrets/SECRET[/versions/VERSION]`,
 			},
 			{
 				name:        "relative path",
@@ -446,6 +515,10 @@ func TestExpandFile(t *testing.T) {
 			Type: "gsm",
 			Ref:  "projects/1/secrets/db/versions/3",
 		}},
+		"resources.db.uri": {Secret: &score.SecretRef{
+			Type: score.SecretTypeGCPSM,
+			Ref:  "projects/my-project/secrets/db-uri/versions/3",
+		}},
 
 		"resources.shared-store.name": {Value: "shared bucket"},
 
@@ -558,6 +631,25 @@ func TestExpandFile(t *testing.T) {
 		}}, output)
 	})
 
+	t.Run("gcpsm secret reference", func(t *testing.T) {
+		file := score.ContainerFile{
+			Content: new("${resources.db.uri}"),
+		}
+		output, err := builder.ExpandFile(file, "one")
+		require.NoError(t, err)
+		assert.Equal(t, &score.SubValue{Secret: &score.SecretRef{
+			Type: score.SecretTypeGCPSM,
+			Ref:  "projects/my-project/secrets/db-uri/versions/3",
+		}}, output)
+	})
+	t.Run("gcpsm secret reference among other placeholders", func(t *testing.T) {
+		file := score.ContainerFile{
+			Content: new("${resources.db.uri}\n${resources.db.uri}"),
+		}
+		_, err := builder.ExpandFile(file, "one")
+		require.EqualError(t, err, "cloud run can only reference a whole secret: the entire file content must be a secret reference")
+	})
+
 	t.Run("unsupported secret type among other placeholders", func(t *testing.T) {
 		file := score.ContainerFile{
 			Content: new("postgresql://${resources.db.username}:${resources.db.ref}@${resources.db.host}"),
@@ -565,6 +657,31 @@ func TestExpandFile(t *testing.T) {
 		_, err := builder.ExpandFile(file, "one")
 		require.ErrorContains(t, err, `unsupported secret type "gsm"`)
 	})
+}
+
+func TestGcpsmSecretKeyRefErrors(t *testing.T) {
+	testCases := []struct {
+		name string
+		ref  string
+	}{
+		{name: "empty", ref: ""},
+		{name: "secret name only", ref: "db-uri"},
+		{name: "versions without a version", ref: "projects/p/secrets/db-uri/versions"},
+		{name: "trailing slash", ref: "projects/p/secrets/db-uri/"},
+		{name: "empty version", ref: "projects/p/secrets/db-uri/versions/"},
+		{name: "empty project", ref: "projects//secrets/db-uri/versions/1"},
+		{name: "empty secret", ref: "projects/p/secrets//versions/1"},
+		{name: "wrong collection", ref: "projects/p/keys/db-uri/versions/1"},
+		{name: "extra segment", ref: "projects/p/secrets/db-uri/versions/1/x"},
+		{name: "leading slash", ref: "/projects/p/secrets/db-uri/versions/1"},
+		{name: "regional secret", ref: "projects/p/locations/europe-west1/secrets/db-uri/versions/1"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			_, err := toSecretKeySelector(testCase.ref)
+			require.EqualError(t, err, `invalid secret reference "`+testCase.ref+`": want projects/PROJECT/secrets/SECRET[/versions/VERSION]`)
+		})
+	}
 }
 
 func TestStrFirstN(t *testing.T) {
