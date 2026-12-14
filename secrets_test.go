@@ -15,10 +15,6 @@
 package cloudrun
 
 import (
-	"maps"
-	"regexp"
-	"slices"
-	"strings"
 	"testing"
 
 	"github.com/score-spec/score-go/v2/score"
@@ -27,86 +23,7 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// validSecretID is what Google Secret Manager accepts as a secret ID.
-var validSecretID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,255}$`)
-
-func TestNameIsAlwaysAValidSecretID(t *testing.T) {
-	keys := []string{
-		"config.yaml",
-		".env",
-		"DB_URL",
-		"a file with spaces",
-		"naïve.json",
-		"nested.dotted.conf",
-		strings.Repeat("very-long-file-name.", 40),
-	}
-
-	for _, key := range keys {
-		t.Run(key, func(t *testing.T) {
-			name := secretID("hello-world-dev", "main", "vol", key)
-			assert.Regexp(t, validSecretID, name)
-			assert.LessOrEqual(t, len(name), maxNameLen)
-		})
-	}
-}
-
-// The name has to survive redeployment unchanged, otherwise every deployment
-// creates a fresh secret instead of adding a version to the existing one.
-func TestNameIsDeterministic(t *testing.T) {
-	assert.Equal(t,
-		secretID("hello-world-dev", "main", "env", "DB_URL"),
-		secretID("hello-world-dev", "main", "env", "DB_URL"),
-	)
-}
-
-func TestNameDistinguishesAmbiguousParts(t *testing.T) {
-	testCases := []struct {
-		name string
-		a, b [4]string
-	}{
-		{
-			// Both render the same readable prefix, so only the hash separates them.
-			name: "the separator also occurs inside a part",
-			a:    [4]string{"app", "b_vol_c", "vol", "d"},
-			b:    [4]string{"app", "b", "vol", "c_vol_d"},
-		},
-		{
-			// Sanitising turns both dots and dashes into "_".
-			name: "sanitising collapses two distinct file names",
-			a:    [4]string{"app", "main", "vol", "config.yaml"},
-			b:    [4]string{"app", "main", "vol", "config-yaml"},
-		},
-		{
-			name: "an env var and a file share a key",
-			a:    [4]string{"app", "main", "env", "TOKEN"},
-			b:    [4]string{"app", "main", "vol", "TOKEN"},
-		},
-		{
-			name: "different containers",
-			a:    [4]string{"app", "main", "env", "TOKEN"},
-			b:    [4]string{"app", "sidecar", "env", "TOKEN"},
-		},
-		{
-			// Secrets are project-global, so two environments in one project must not collide.
-			name: "different workloads",
-			a:    [4]string{"app-dev", "main", "env", "TOKEN"},
-			b:    [4]string{"app-prod", "main", "env", "TOKEN"},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.NotEqual(t,
-				secretID(tc.a[0], tc.a[1], tc.a[2], tc.a[3]),
-				secretID(tc.b[0], tc.b[1], tc.b[2], tc.b[3]),
-			)
-		})
-	}
-}
-
-// The secrets a manifest references are exactly the ones Generate saved, so
-// DeleteUnused keeps every secret the deployed service still needs.
-func TestReferencedSecretsMatchesTheSavedSecrets(t *testing.T) {
+func TestReferencedSecrets(t *testing.T) {
 	workload := score.Workload{
 		Metadata: score.WorkloadMetadata{"name": "hello-world"},
 		Containers: score.WorkloadContainers{"main": {
@@ -114,28 +31,29 @@ func TestReferencedSecretsMatchesTheSavedSecrets(t *testing.T) {
 			Variables: score.ContainerVariables{
 				"HOST":     "${resources.db.host}",
 				"PASSWORD": "${resources.db.password}",
-				"DSN":      "postgres://app:${resources.db.password}@${resources.db.host}",
+				"DSN":      "${resources.db.uri}",
 			},
 			Files: score.ContainerFiles{
-				"/etc/app/config.yaml": {Content: new("password: ${resources.db.password}")},
+				"/etc/tls/ca.pem": {Content: new("${resources.db.cert}")},
 			},
 		}},
 		Resources: score.WorkloadResources{"db": {Type: "postgres"}},
 	}
 	substitutions := score.Substitutions{
 		"resources.db.host":     {Value: "db.example.com"},
-		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
+		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/p/secrets/db-password/versions/1"}},
+		// Another version of the same secret is listed once.
+		"resources.db.uri":  {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/p/secrets/db-password/versions/2"}},
+		"resources.db.cert": {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/p/secrets/db-cert"}},
 	}
-	saver := newFakeSecretSaver()
-	manifests, err := NewGenerator(saver).Generate(t.Context(), &workload, substitutions)
+	manifests, err := NewGenerator().Generate(t.Context(), &workload, substitutions)
 	require.NoError(t, err)
-	wantSaved := slices.Sorted(maps.Keys(saver.saved))
-	require.Len(t, wantSaved, 3, "PASSWORD, DSN and the config file")
+	want := []string{"projects/p/secrets/db-cert", "projects/p/secrets/db-password"}
 
 	t.Run("json", func(t *testing.T) {
 		names, err := ReferencedSecrets(manifests[ServiceManifestKey])
 		require.NoError(t, err)
-		assert.Equal(t, wantSaved, names)
+		assert.Equal(t, want, names)
 	})
 
 	t.Run("yaml", func(t *testing.T) {
@@ -143,7 +61,7 @@ func TestReferencedSecretsMatchesTheSavedSecrets(t *testing.T) {
 		require.NoError(t, err)
 		names, err := ReferencedSecrets(asYAML)
 		require.NoError(t, err)
-		assert.Equal(t, wantSaved, names)
+		assert.Equal(t, want, names)
 	})
 }
 

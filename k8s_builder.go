@@ -16,7 +16,6 @@ package cloudrun
 
 import (
 	"cmp"
-	"context"
 	"crypto/sha1"
 	"encoding/hex"
 	"fmt"
@@ -38,53 +37,45 @@ const volumeResourceType = "volume"
 type k8sBuilder struct {
 	workload      score.Workload
 	substitutions score.Substitutions
-	secrets       SecretSaver
 	serviceName   string
 }
 
-// newK8sBuilder returns a builder for the workload. serviceName names the secrets and file volumes.
-func newK8sBuilder(workload score.Workload, substitutions score.Substitutions, secrets SecretSaver, serviceName string) *k8sBuilder {
+// newK8sBuilder returns a builder for the workload. serviceName names the file volumes.
+func newK8sBuilder(workload score.Workload, substitutions score.Substitutions, serviceName string) *k8sBuilder {
 	return &k8sBuilder{
 		workload:      workload,
 		substitutions: substitutions,
-		secrets:       secrets,
 		serviceName:   serviceName,
 	}
 }
 
-func (b *k8sBuilder) EnvVar(ctx context.Context, containerName string) ([]corev1.EnvVar, error) {
+// EnvVar builds the environment variables of a container.
+func (b *k8sBuilder) EnvVar(containerName string) ([]corev1.EnvVar, error) {
 	envVars := make([]corev1.EnvVar, 0)
 	for name, value := range b.workload.Containers[containerName].Variables {
 		placeholders := getAllPlaceholdersInString(value)
-
-		if ref, err := b.wholeSecretRef(value, placeholders); err != nil {
-			return nil, fmt.Errorf("resolving variable %s in container %s: %w", name, containerName, err)
-		} else if ref != nil {
-			envVars = append(envVars, corev1.EnvVar{
-				Name:      name,
-				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: ref},
-			})
-			continue
-		}
-
 		placeholderStrs := map[string]string{}
-		isSecret := false
+		// If a placeholder replaced with a secret reference, the entire variable value must be this secret reference.
+		var secretRef *corev1.SecretKeySelector
 		for _, placeholder := range placeholders {
 			output, err := b.substitutions.Resolve(placeholder)
 			if err != nil {
 				return nil, err
 			}
-			if output.Secret != nil && output.Secret.Type == score.SecretTypeGCPSM {
-				return nil, fmt.Errorf("cloud run can only reference a whole secret: the entire variable value must be a secret reference, got: %s", value)
-			}
 			if output.Secret != nil {
-				isSecret = true
-				str, err := secretValue(output.Secret)
-				if err != nil {
-					return nil, fmt.Errorf("resolving placeholder ${%s} in secret with name %s: %w", placeholder, name, err)
+				if len(placeholders) != 1 || value != "${"+placeholder+"}" {
+					return nil, fmt.Errorf("cloud run can only reference a whole secret: the entire variable value must be a secret reference, got: %s", value)
 				}
-				placeholderStrs[placeholder] = str
-			} else if output.Value != nil {
+				if output.Secret.Type != score.SecretTypeGCPSM {
+					return nil, fmt.Errorf("resolving variable %s in container %s: resolving placeholder ${%s}: unsupported secret type %q: Cloud Run only supports %q secrets",
+						name, containerName, placeholder, output.Secret.Type, score.SecretTypeGCPSM)
+				}
+				if secretRef, err = toSecretKeySelector(output.Secret.Ref); err != nil {
+					return nil, fmt.Errorf("resolving variable %s in container %s: resolving placeholder ${%s}: %w", name, containerName, placeholder, err)
+				}
+				break
+			}
+			if output.Value != nil {
 				str, err := decodeToString(output.Value)
 				if err != nil {
 					return nil, fmt.Errorf("resolving placeholder ${%s}: %w", placeholder, err)
@@ -92,34 +83,15 @@ func (b *k8sBuilder) EnvVar(ctx context.Context, containerName string) ([]corev1
 				placeholderStrs[placeholder] = str
 			}
 		}
+		if secretRef != nil {
+			envVars = append(envVars, corev1.EnvVar{Name: name, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: secretRef}})
+			continue
+		}
 		replacedVal, err := replaceAllPlaceholdersInString(value, placeholderStrs)
 		if err != nil {
 			return nil, fmt.Errorf("resolving variable %s in container %s: %w", name, containerName, err)
 		}
-		if isSecret {
-			// Save the secret to GSM and add the env var reference
-			secretName := secretID(b.serviceName, containerName, "env", name)
-			secretVersion, err := b.secrets.SaveSecret(ctx, b.serviceName, secretName, replacedVal)
-			if err != nil {
-				return nil, fmt.Errorf("resolving variable %s in container %s: saving secret to google secret manager: %w", name, containerName, err)
-			}
-			envVars = append(envVars, corev1.EnvVar{
-				Name: name,
-				ValueFrom: &corev1.EnvVarSource{
-					SecretKeyRef: &corev1.SecretKeySelector{
-						Key: secretVersion,
-						LocalObjectReference: corev1.LocalObjectReference{
-							Name: secretName,
-						},
-					},
-				},
-			})
-		} else {
-			envVars = append(envVars, corev1.EnvVar{
-				Name:  name,
-				Value: replacedVal,
-			})
-		}
+		envVars = append(envVars, corev1.EnvVar{Name: name, Value: replacedVal})
 	}
 	slices.SortFunc(envVars, func(a, b corev1.EnvVar) int {
 		return strings.Compare(a.Name, b.Name)
@@ -213,7 +185,7 @@ func (b *k8sBuilder) Volumes() (map[string][]corev1.VolumeMount, []corev1.Volume
 	return volumeMounts, volumesAsSlice, nil
 }
 
-func (b *k8sBuilder) ContainerFiles(ctx context.Context) (map[string][]corev1.VolumeMount, []corev1.Volume, error) {
+func (b *k8sBuilder) ContainerFiles() (map[string][]corev1.VolumeMount, []corev1.Volume, error) {
 	volumes := make([]corev1.Volume, 0)
 	volumeMounts := map[string][]corev1.VolumeMount{}
 
@@ -262,32 +234,17 @@ func (b *k8sBuilder) ContainerFiles(ctx context.Context) (map[string][]corev1.Vo
 			if err != nil {
 				return nil, nil, fmt.Errorf("file mode for file %s/%s is invalid: %w", dir, fileName, err)
 			}
-			var secretName, secretVersion string
-			if content.Secret.Type == score.SecretTypeGCPSM {
-				ref, err := toSecretKeySelector(content.Secret.Ref)
-				if err != nil {
-					return nil, nil, fmt.Errorf("file %s/%s: %w", dir, fileName, err)
-				}
-				secretName, secretVersion = ref.Name, ref.Key
-			} else {
-				// Save the secret to GSM
-				str, err := decodeToString(content.Secret.Value)
-				if err != nil {
-					return nil, nil, fmt.Errorf("file %s/%s: %w", dir, fileName, err)
-				}
-				secretName = secretID(b.serviceName, containerName, "vol", fileName)
-				secretVersion, err = b.secrets.SaveSecret(ctx, b.serviceName, secretName, str)
-				if err != nil {
-					return nil, nil, fmt.Errorf("file %s/%s: saving secret to google secret manager: %w", dir, fileName, err)
-				}
+			ref, err := toSecretKeySelector(content.Secret.Ref)
+			if err != nil {
+				return nil, nil, fmt.Errorf("file %s/%s: %w", dir, fileName, err)
 			}
 			volume := corev1.Volume{
 				VolumeSource: corev1.VolumeSource{
 					Secret: &corev1.SecretVolumeSource{
-						SecretName: secretName,
+						SecretName: ref.Name,
 						Items: []corev1.KeyToPath{
 							{
-								Key:  secretVersion,
+								Key:  ref.Key,
 								Path: fileName,
 								Mode: fileMode,
 							},
@@ -315,12 +272,12 @@ func (b *k8sBuilder) ContainerFiles(ctx context.Context) (map[string][]corev1.Vo
 	return volumeMounts, volumes, nil
 }
 
-func (b *k8sBuilder) Pod(ctx context.Context) (*corev1.Pod, error) {
+func (b *k8sBuilder) Pod() (*corev1.Pod, error) {
 	volumeMounts, volumes, err := b.Volumes()
 	if err != nil {
 		return nil, err
 	}
-	fileVolumeMounts, fileVolumes, err := b.ContainerFiles(ctx)
+	fileVolumeMounts, fileVolumes, err := b.ContainerFiles()
 	if err != nil {
 		return nil, err
 	}
@@ -335,7 +292,7 @@ func (b *k8sBuilder) Pod(ctx context.Context) (*corev1.Pod, error) {
 	}
 	containers := make([]corev1.Container, 0)
 	for containerName, scoreContainer := range b.workload.Containers {
-		envVars, err := b.EnvVar(ctx, containerName)
+		envVars, err := b.EnvVar(containerName)
 		if err != nil {
 			return nil, err
 		}
@@ -396,7 +353,7 @@ func (b *k8sBuilder) Pod(ctx context.Context) (*corev1.Pod, error) {
 // ExpandFile returns the SubValue that can be used as the value of
 // the file.
 //
-// A file with a secret in it is a direct secret. Only direct secrets are supported.
+// A file whose whole content is one gcpsm secret placeholder is that secret. Other files are plain values.
 func (b *k8sBuilder) ExpandFile(file score.ContainerFile, containerName string) (*score.SubValue, error) {
 	if file.Content == nil {
 		return nil, fmt.Errorf("content missing")
@@ -406,24 +363,22 @@ func (b *k8sBuilder) ExpandFile(file score.ContainerFile, containerName string) 
 	}
 	placeholders := getAllPlaceholdersInString(*file.Content)
 	placeholderStrs := map[string]string{}
-	isOutputSecret := false
 	for _, placeholder := range placeholders {
 		output, err := b.substitutions.Resolve(placeholder)
 		if err != nil {
 			return nil, err
 		}
-		if output.Secret != nil && output.Secret.Type == score.SecretTypeGCPSM {
+		if output.Secret != nil {
+			if output.Secret.Type != score.SecretTypeGCPSM {
+				return nil, fmt.Errorf("resolving placeholder ${%s}: unsupported secret type %q: Cloud Run only supports %q secrets",
+					placeholder, output.Secret.Type, score.SecretTypeGCPSM)
+			}
 			if len(placeholders) != 1 || *file.Content != "${"+placeholder+"}" {
 				return nil, fmt.Errorf("cloud run can only reference a whole secret: the entire file content must be a secret reference")
 			}
 			return &score.SubValue{Secret: output.Secret}, nil
 		}
-		if output.Secret != nil {
-			if placeholderStrs[placeholder], err = secretValue(output.Secret); err != nil {
-				return nil, fmt.Errorf("resolving placeholder ${%s}: %w", placeholder, err)
-			}
-			isOutputSecret = true
-		} else if output.Value != nil {
+		if output.Value != nil {
 			if placeholderStrs[placeholder], err = decodeToString(output.Value); err != nil {
 				return nil, fmt.Errorf("resolving placeholder ${%s}: %w", placeholder, err)
 			}
@@ -433,30 +388,7 @@ func (b *k8sBuilder) ExpandFile(file score.ContainerFile, containerName string) 
 	if err != nil {
 		return nil, err
 	}
-	if isOutputSecret {
-		return &score.SubValue{Secret: &score.SecretRef{Value: expandedFile, Type: score.SecretTypeDirect}}, nil
-	}
 	return &score.SubValue{Value: expandedFile}, nil
-}
-
-// wholeSecretRef returns a secret key selector when the value is exactly one placeholder resolving to a gcpsm
-// secret reference, and nil otherwise.
-func (b *k8sBuilder) wholeSecretRef(value string, placeholders []string) (*corev1.SecretKeySelector, error) {
-	if len(placeholders) != 1 || value != "${"+placeholders[0]+"}" {
-		return nil, nil
-	}
-	output, err := b.substitutions.Resolve(placeholders[0])
-	if err != nil {
-		return nil, err
-	}
-	if output.Secret == nil || output.Secret.Type != score.SecretTypeGCPSM {
-		return nil, nil
-	}
-	ref, err := toSecretKeySelector(output.Secret.Ref)
-	if err != nil {
-		return nil, fmt.Errorf("resolving placeholder ${%s}: %w", placeholders[0], err)
-	}
-	return ref, nil
 }
 
 // toSecretKeySelector converts a Secret Manager secret `projects/PROJECT/secrets/SECRET[/versions/VERSION]` into
@@ -476,21 +408,6 @@ func toSecretKeySelector(ref string) (*corev1.SecretKeySelector, error) {
 		LocalObjectReference: corev1.LocalObjectReference{Name: strings.Join(parts[:4], "/")},
 		Key:                  version,
 	}, nil
-}
-
-// secretValue returns the value of a secret.
-func secretValue(secret *score.SecretRef) (string, error) {
-	switch secret.Type {
-	case score.SecretTypeDirect:
-		if secret.Value == nil {
-			return "", fmt.Errorf("direct secret has no value")
-		}
-		return decodeToString(secret.Value)
-	default:
-		// gcpsm references are mapped to Cloud Run secret references before values are expanded.
-		// Other secret stores are not supported by Cloud Run.
-		return "", fmt.Errorf("unsupported secret type %q: Cloud Run only supports %q and %q secrets", secret.Type, score.SecretTypeGCPSM, score.SecretTypeDirect)
-	}
 }
 
 func k8sResourceRequirementsFromScore(resources *score.ContainerResources) (corev1.ResourceRequirements, error) {

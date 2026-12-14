@@ -4,8 +4,8 @@ A Go library that turns a [Score](https://score.dev) workload into a
 [Google Cloud Run](https://cloud.google.com/run) service manifest
 (`serving.knative.dev/v1` `Service`). This manifest can be applied with `gcloud run services replace`.
 
-Secret values are never written into the manifest. They are stored in Google Secret Manager,
-and the manifest references them.
+Secrets are referenced, never written into the manifest: they live in Google Secret Manager,
+and the substitutions point to them.
 
 `cloudrun.Generator` implements the `score.Generator` interface from
 [`github.com/score-spec/score-go/v2/score`](https://github.com/score-spec/score-go/tree/v2), so it
@@ -24,13 +24,6 @@ As a command line tool:
 ```sh
 go install github.com/humanitec/cloudrun-score-generator/cmd/score-cloudrun@latest
 ```
-
-## Packages
-
-| Import path | Package | Contents |
-|---|---|---|
-| `github.com/humanitec/cloudrun-score-generator` | `cloudrun` | `Generator`, which implements `score.Generator` for Cloud Run |
-| `github.com/humanitec/cloudrun-score-generator/secretmanager` | `secretmanager` | `Client`, a `cloudrun.SecretSaver` backed by Google Secret Manager |
 
 The root package is named `cloudrun`, not after the module path, so you refer to it as `cloudrun.Generator`.
 
@@ -72,7 +65,6 @@ import (
 	"sigs.k8s.io/yaml"
 
 	cloudrun "github.com/humanitec/cloudrun-score-generator"
-	"github.com/humanitec/cloudrun-score-generator/secretmanager"
 )
 
 func main() {
@@ -90,13 +82,13 @@ func main() {
 	// Substitutions normally come from your score.Provisioner: one entry per ${resources.*} placeholder.
 	substitutions := score.Substitutions{
 		"resources.db.host":     {Value: "10.0.0.5"},
-		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
+		"resources.db.password": {Secret: &score.SecretRef{
+			Type: score.SecretTypeGCPSM,
+			Ref:  "projects/my-gcp-project/secrets/db-password/versions/1",
+		}},
 	}
 
-	secrets := secretmanager.New("my-gcp-project", "europe-west1")
-	defer secrets.Close()
-
-	var gen score.Generator = cloudrun.NewGenerator(secrets)
+	var gen score.Generator = cloudrun.NewGenerator()
 	manifests, err := gen.Generate(ctx, &workload, substitutions)
 	if err != nil {
 		log.Fatal(err)
@@ -106,8 +98,8 @@ func main() {
 ```
 
 `Generate` returns a map with one entry, `cloudrun.ServiceManifestKey`, which holds the service
-manifest as JSON. In this example `DB_HOST` is set as a plain value. `DB_PASSWORD` is saved to
-Secret Manager and referenced from the manifest through `secretKeyRef`.
+manifest as JSON. In this example `DB_HOST` is set as a plain value. `DB_PASSWORD` references
+version 1 of the `db-password` secret through `secretKeyRef`.
 
 ### Substitutions
 
@@ -118,11 +110,9 @@ placeholders, such as `${metadata.name}`, before calling `Generate` (it should b
 A `score.SubValue` holds either:
 
 - `Value`: a plain value. Values that aren't strings are encoded as JSON.
-- `Secret`: a secret, either:
-  - `score.SecretTypeGCPSM`: a reference to an existing Secret Manager secret version, with
-    `SecretRef.Ref` set to `projects/PROJECT/secrets/SECRET/versions/VERSION`, or
-    `projects/PROJECT/secrets/SECRET` for the latest version.
-  - `score.SecretTypeDirect`: the secret value in `SecretRef.Value`.
+- `Secret`: a reference to an existing Secret Manager secret, of type `score.SecretTypeGCPSM`
+  (`gcpsm`), with `SecretRef.Ref` set to `projects/PROJECT/secrets/SECRET/versions/VERSION`, or
+  `projects/PROJECT/secrets/SECRET` for the latest version.
 
 A variable or file whose whole value is one `gcpsm` placeholder, such as
 `DATABASE_URL: ${resources.db.uri}`, references that secret version from the manifest. Cloud Run can
@@ -130,10 +120,8 @@ only reference a whole secret, so a `gcpsm` placeholder can't be combined with o
 placeholders. To use a composite value such as a connection string, have the resource output it as a
 single secret, or pass the parts as separate variables and assemble them in the container.
 
-A variable that uses at least one direct secret placeholder is stored in Secret Manager as a whole and
-referenced from the manifest. Other variables are set as plain values. Files are always mounted from
-Secret Manager, so a file must use a `gcpsm` placeholder or at least one direct secret placeholder (see
-[Limitations](#limitations)).
+Other variables are set as plain values. Files are always mounted from Secret Manager, so a file's
+content must be one `gcpsm` placeholder (see [Limitations](#limitations)).
 
 ### Service name
 
@@ -149,57 +137,13 @@ workload = cloudrun.WithServiceName(workload, "hello-world-dev")
 
 ### Secrets
 
-`NewGenerator` takes a `cloudrun.SecretSaver`. `secretmanager.Client` is the default
-implementation. You can provide your own, for example for tests:
+The service's identity needs access to the secrets the manifest references. `cloudrun.ReferencedSecrets`
+lists them, as `projects/PROJECT/secrets/SECRET`, for example to grant
+`roles/secretmanager.secretAccessor` before deploying:
 
 ```go
-type SecretSaver interface {
-	// SaveSecret stores value under name for the service and returns the secret's version.
-	SaveSecret(ctx context.Context, service, name, value string) (string, error)
-}
+secrets, err := cloudrun.ReferencedSecrets(manifests[cloudrun.ServiceManifestKey])
 ```
-
-`secretmanager.New(project, region, ...Option)`:
-
-- creates secrets in `project`, replicated to `region`. Cloud Run only accepts secrets replicated
-  to the service's region, so `region` must be the region the service runs in.
-- adds a version only when the value has changed, so redeploying an unchanged workload doesn't
-  create a new revision.
-- labels each secret with `managed-by` and `service`.
-- connects to Google only when the first secret is saved. A workload without secrets needs
-  neither credentials nor a project.
-
-Options:
-
-```go
-secrets := secretmanager.New("my-gcp-project", "europe-west1",
-	// Credentials, endpoint or quota project for the Google client.
-	// Default: Application Default Credentials.
-	secretmanager.WithClientOptions(option.WithCredentialsFile("key.json")),
-	// Value of the managed-by label. Default: secretmanager.DefaultManagedBy ("score2cloudrun").
-	secretmanager.WithManagedBy("my-platform"),
-)
-```
-
-To remove secrets that earlier deployments of a service created but the current one no longer
-uses, call `DeleteUnused` with the secrets the deployed manifest references. Call it only after
-the manifest has been deployed: until then the running revision still reads the old secrets.
-
-```go
-manifest := manifests[cloudrun.ServiceManifestKey]
-// ... deploy the manifest ...
-keep, err := cloudrun.ReferencedSecrets(manifest)
-if err != nil {
-	log.Fatal(err)
-}
-if err := secrets.DeleteUnused(ctx, cloudrun.ServiceName(&workload), keep); err != nil {
-	log.Fatal(err)
-}
-```
-
-`DeleteUnused` deletes secrets labeled with `managed-by=<WithManagedBy value, default score2cloudrun>` and `service=<service-name>`
-except those listed in `keep`. Pass empty `keep` to delete all secrets after the service has been
-deleted.
 
 ### Volumes
 
@@ -238,31 +182,16 @@ resources.db.host:
   value: 10.0.0.5
 resources.db.password:
   secret:
-    type: direct
-    value: s3cr3t
+    type: gcpsm
+    ref: projects/my-gcp-project/secrets/db-password/versions/1
 ```
 
 The tool runs no normalizer or provisioner. Only `${resources.*}` placeholders are resolved.
 
-By default, `generate` is a dry run. Secrets are not saved, and the manifest references their
-`latest` version, which is useful to preview the manifest without Google credentials. To deploy
-the manifest, pass `--save-secrets` so the secrets are stored in Secret Manager:
-
 ```sh
-score-cloudrun generate --file score.yaml --substitutions subs.yaml --service-name hello-world-dev \
-  --save-secrets --project my-gcp-project --region europe-west1 > service.yaml
+score-cloudrun generate --file score.yaml --substitutions subs.yaml --service-name hello-world-dev > service.yaml
 gcloud run services replace service.yaml --region europe-west1
-score-cloudrun delete-unused-secrets --manifest service.yaml --project my-gcp-project
 ```
 
-`delete-unused-secrets` deletes the service's secrets that the deployed manifest no longer
-references. Run it only after the deployment succeeded. To delete all secrets of a service, for
-example after deleting the service:
-
-```sh
-gcloud run services delete hello-world-dev --region europe-west1
-score-cloudrun delete-unused-secrets --service hello-world-dev --all --project my-gcp-project
-```
-
-Run `score-cloudrun --help` or `score-cloudrun COMMAND --help` for all flags. The tool exits
+Run `score-cloudrun --help` or `score-cloudrun generate --help` for all flags. The tool exits
 with code 2 for usage errors and 1 for other errors.
