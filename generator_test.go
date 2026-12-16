@@ -25,10 +25,10 @@ import (
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
 )
 
-// A generator is not bound to one service: each workload names its own service and secrets.
+// A generator is not bound to one service: each workload names its own service.
 func TestGenerateMultipleWorkloads(t *testing.T) {
 	substitutions := score.Substitutions{
-		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
+		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeGCPSM, Ref: "projects/p/secrets/db-password/versions/1"}},
 	}
 	workloadFor := func(name string) score.Workload {
 		return score.Workload{
@@ -40,8 +40,7 @@ func TestGenerateMultipleWorkloads(t *testing.T) {
 			Resources: score.WorkloadResources{"db": {Type: "postgres"}},
 		}
 	}
-	saver := newFakeSecretSaver()
-	gen := NewGenerator(saver)
+	gen := NewGenerator()
 
 	for _, tc := range []struct{ workload, service string }{
 		{workload: "one", service: "one-dev"},
@@ -57,10 +56,7 @@ func TestGenerateMultipleWorkloads(t *testing.T) {
 		env := service.Spec.Template.Spec.Containers[0].Env
 		require.Len(t, env, 2)
 		assert.Equal(t, tc.workload, env[1].Value, "each workload keeps its own variables")
-
-		secretName := secretID(tc.service, "main", "env", "PASSWORD")
-		assert.Equal(t, secretName, env[0].ValueFrom.SecretKeyRef.Name)
-		assert.Equal(t, tc.service, saver.services[secretName], "the secret is saved for its own service")
+		assert.Equal(t, "projects/p/secrets/db-password", env[0].ValueFrom.SecretKeyRef.Name)
 	}
 }
 
@@ -71,34 +67,23 @@ func TestGenerateNoContainers(t *testing.T) {
 		Service:  &score.WorkloadService{},
 	}
 
-	manifests, err := NewGenerator(newFakeSecretSaver()).Generate(t.Context(), &workload, nil)
+	manifests, err := NewGenerator().Generate(t.Context(), &workload, nil)
 
 	require.ErrorContains(t, err, "needs at least one container")
 	assert.Nil(t, manifests)
 }
 
-// Without a name, secrets would be saved under "" before Cloud Run rejects the service.
 func TestGenerateNoServiceName(t *testing.T) {
 	workload := score.Workload{
-		Containers: score.WorkloadContainers{"main": {
-			Image:     "busybox:latest",
-			Variables: score.ContainerVariables{"PASSWORD": "${resources.db.password}"},
-		}},
-		Resources: score.WorkloadResources{"db": {Type: "postgres"}},
+		Containers: score.WorkloadContainers{"main": {Image: "busybox:latest"}},
 	}
-	substitutions := score.Substitutions{
-		"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
-	}
-	saver := newFakeSecretSaver()
 
-	manifests, err := NewGenerator(saver).Generate(t.Context(), &workload, substitutions)
+	manifests, err := NewGenerator().Generate(t.Context(), &workload, nil)
 
 	require.ErrorContains(t, err, "needs a name")
 	assert.Nil(t, manifests)
-	assert.Empty(t, saver.services, "no secret is saved")
 }
 
-// An invalid name is rejected before manifest is generated or any secret is saved, as the name also labels the secrets.
 func TestGenerateServiceName(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
@@ -118,31 +103,22 @@ func TestGenerateServiceName(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			workload := WithServiceName(score.Workload{
-				Containers: score.WorkloadContainers{"main": {
-					Image:     "busybox:latest",
-					Variables: score.ContainerVariables{"PASSWORD": "${resources.db.password}"},
-				}},
-				Resources: score.WorkloadResources{"db": {Type: "postgres"}},
+				Containers: score.WorkloadContainers{"main": {Image: "busybox:latest"}},
 			}, tc.name)
-			substitutions := score.Substitutions{
-				"resources.db.password": {Secret: &score.SecretRef{Type: score.SecretTypeDirect, Value: "s3cr3t"}},
-			}
-			saver := newFakeSecretSaver()
 
-			_, err := NewGenerator(saver).Generate(t.Context(), &workload, substitutions)
+			_, err := NewGenerator().Generate(t.Context(), &workload, nil)
 
 			if tc.valid {
 				require.NoError(t, err)
 				return
 			}
 			require.ErrorContains(t, err, "invalid Cloud Run service name")
-			assert.Empty(t, saver.services, "no secret is saved")
 		})
 	}
 }
 
 func TestGenerateNilWorkload(t *testing.T) {
-	manifests, err := NewGenerator(newFakeSecretSaver()).Generate(t.Context(), nil, nil)
+	manifests, err := NewGenerator().Generate(t.Context(), nil, nil)
 
 	require.ErrorContains(t, err, "no workload")
 	assert.Nil(t, manifests)

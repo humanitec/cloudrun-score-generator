@@ -40,28 +40,21 @@ const ServiceManifestKey = "service"
 // Without it, the service is named after metadata.name.
 const ServiceNameAnnotation = "google-cloud-run.score.dev/service-name"
 
-// SecretSaver stores a secret value of a service under name and returns the version of the secret
-// so that it can be referenced in the Cloud Run service manifest.
-type SecretSaver interface {
-	SaveSecret(ctx context.Context, service, name, value string) (string, error)
-}
-
 // Generator generates a Cloud Run service manifest from a Score workload.
-type Generator struct {
-	secrets SecretSaver
-}
+//
+// Secrets are referenced, never stored: a secret substitution must be a gcpsm reference to an existing
+// Secret Manager secret.
+type Generator struct{}
 
 var _ score.Generator = (*Generator)(nil)
 
-// NewGenerator returns a Generator that stores secret values with secrets.
-func NewGenerator(secrets SecretSaver) *Generator {
-	return &Generator{
-		secrets: secrets,
-	}
+// NewGenerator returns a Generator.
+func NewGenerator() *Generator {
+	return &Generator{}
 }
 
 // Generate generates a Cloud Run Service manifest from the score spec and the substitution map.
-func (p *Generator) Generate(ctx context.Context, spec *score.Workload, substitutions score.Substitutions) (map[string][]byte, error) {
+func (p *Generator) Generate(_ context.Context, spec *score.Workload, substitutions score.Substitutions) (map[string][]byte, error) {
 	if spec == nil {
 		return nil, fmt.Errorf("no workload to generate a Cloud Run service from")
 	}
@@ -73,15 +66,14 @@ func (p *Generator) Generate(ctx context.Context, spec *score.Workload, substitu
 	if serviceName == "" {
 		return nil, fmt.Errorf("a Cloud Run service needs a name: set metadata.name or the %s annotation", ServiceNameAnnotation)
 	}
-	// Cloud Run accepts DNS-1035 labels as service names. These are also valid Secret Manager label values
-	// (secrets are labeled with a service name).
+	// Cloud Run accepts DNS-1035 labels as service names.
 	if errs := validation.IsDNS1035Label(serviceName); len(errs) > 0 {
 		return nil, fmt.Errorf("invalid Cloud Run service name %q: %s", serviceName, strings.Join(errs, "; "))
 	}
 
-	builder := newK8sBuilder(*spec, substitutions, p.secrets, serviceName)
+	builder := newK8sBuilder(*spec, substitutions, serviceName)
 
-	pod, err := builder.Pod(ctx)
+	pod, err := builder.Pod()
 	if err != nil {
 		return nil, fmt.Errorf("generating cloud run pod: %w", err)
 	}
