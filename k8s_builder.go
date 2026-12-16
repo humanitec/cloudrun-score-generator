@@ -64,7 +64,7 @@ func (b *k8sBuilder) EnvVar(containerName string) ([]corev1.EnvVar, error) {
 			}
 			if output.Secret != nil {
 				if len(placeholders) != 1 || value != "${"+placeholder+"}" {
-					return nil, fmt.Errorf("cloud run can only reference a whole secret: the entire variable value must be a secret reference, got: %s", value)
+					return nil, fmt.Errorf("resolving variable %s in container %s: cloud run can only reference a whole secret: the entire variable value must be a secret reference, got: %s", name, containerName, value)
 				}
 				if output.Secret.Type != score.SecretTypeGCPSM {
 					return nil, fmt.Errorf("resolving variable %s in container %s: resolving placeholder ${%s}: unsupported secret type %q: Cloud Run only supports %q secrets",
@@ -225,7 +225,7 @@ func (b *k8sBuilder) ContainerFiles() (map[string][]corev1.VolumeMount, []corev1
 			}
 			content, err := b.ExpandFile(*files[fileName], containerName)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, fmt.Errorf("failed to expand file %s/%s: %w", dir, fileName, err)
 			}
 			if content.Secret == nil {
 				return nil, nil, fmt.Errorf("file %s/%s: cloudrun only supports mounting files from google secret manager secrets (gsm)", dir, fileName)
