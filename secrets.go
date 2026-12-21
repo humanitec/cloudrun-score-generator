@@ -15,42 +15,16 @@
 package cloudrun
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
-	"regexp"
 	"slices"
-	"strings"
 
 	servingv1 "knative.dev/serving/pkg/apis/serving/v1"
 	"sigs.k8s.io/yaml"
 )
 
-// illegalChars matches characters not allowed in a Google Secret Manager
-// secret ID.
-var illegalChars = regexp.MustCompile(`[^A-Za-z0-9_-]`)
-
-const (
-	// maxNameLen is the longest secret ID Google Secret Manager accepts.
-	maxNameLen = 255
-)
-
-// secretID builds a Google Secret Manager secret ID from a workload name, container name, kind and name
-// of the variable. Secret Manager only accepts [A-Za-z0-9_-]{1,255}.
-func secretID(workloadName, containerName, kind, key string) string {
-	parts := []string{workloadName, containerName, kind, key}
-	h := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
-	suffix := hex.EncodeToString(h[:])
-
-	name := illegalChars.ReplaceAllString(strings.Join(parts, "_"), "_")
-	if maxLen := maxNameLen - 64 - 1; len(name) > maxLen {
-		name = name[:maxLen]
-	}
-	return name + "_" + suffix
-}
-
-// ReferencedSecrets returns the sorted, unique names of the Secret Manager secrets that a
-// Cloud Run service manifest references in environment variables and secret volumes.
+// ReferencedSecrets returns the sorted, unique Secret Manager secrets, as projects/PROJECT/secrets/SECRET,
+// that a Cloud Run service manifest references in environment variables and secret volumes.
+// For example, to grant the service's identity access to them.
 //
 // It returns an error for anything but a serving.knative.dev/v1 Service.
 func ReferencedSecrets(manifest []byte) ([]string, error) {

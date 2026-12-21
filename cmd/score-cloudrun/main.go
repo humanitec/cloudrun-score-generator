@@ -13,7 +13,7 @@
 // limitations under the License.
 
 // Command score-cloudrun generates Google Cloud Run service manifests from Score
-// workloads and cleans up the Secret Manager secrets they no longer use.
+// workloads.
 package main
 
 import (
@@ -31,21 +31,15 @@ import (
 	"sigs.k8s.io/yaml"
 
 	cloudrun "github.com/humanitec/cloudrun-score-generator"
-	"github.com/humanitec/cloudrun-score-generator/secretmanager"
 )
 
 const usage = `score-cloudrun generates Google Cloud Run service manifests from Score workloads.
 
 Usage:
   score-cloudrun generate --file score.yaml [--substitutions subs.yaml] [--service-name NAME] [--output yaml|json]
-                          [--save-secrets --project PROJECT --region REGION]
-  score-cloudrun delete-unused-secrets --project PROJECT --manifest service.json
-  score-cloudrun delete-unused-secrets --project PROJECT --service NAME --all
 
 Commands:
-  generate               Print the Cloud Run service manifest for a Score workload.
-  delete-unused-secrets  Delete the secrets of a service that its deployed manifest no longer
-                         references. Run it after the manifest has been deployed.
+  generate  Print the Cloud Run service manifest for a Score workload.
 
 Run "score-cloudrun COMMAND --help" for the flags of a command.
 `
@@ -77,8 +71,6 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	switch args[0] {
 	case "generate":
 		err = runGenerate(ctx, args[1:], stdout, stderr)
-	case "delete-unused-secrets":
-		err = runDeleteUnusedSecrets(ctx, args[1:], stderr)
 	case "help", "-h", "-help", "--help":
 		_, _ = fmt.Fprint(stdout, usage)
 		return 0
@@ -131,15 +123,11 @@ func runGenerate(ctx context.Context, args []string, stdout, stderr io.Writer) e
 
 Only ${resources.*} placeholders are resolved. The Score specification must be normalized.
 
-By default secrets are not saved and the manifest references their "latest" version, which is
-enough to preview the manifest. Pass --save-secrets to store them in Google Secret Manager,
-which is required for a manifest that is deployed.`, stderr)
+Secrets must already be stored in Google Secret Manager: a secret substitution is a gcpsm
+reference, which the manifest references.`, stderr)
 	file := fs.String("file", "", "Score workload file, YAML or JSON (required)")
-	subsFile := fs.String("substitutions", "", "substitutions file, YAML or JSON: a map of placeholders, such as resources.db.host, to {value: ...} or {secret: {type: direct, value: ...}}")
+	subsFile := fs.String("substitutions", "", "substitutions file, YAML or JSON: a map of placeholders, such as resources.db.host, to {value: ...} or {secret: {type: gcpsm, ref: projects/PROJECT/secrets/SECRET[/versions/VERSION]}}")
 	serviceName := fs.String("service-name", "", "Cloud Run service name, instead of the workload's annotation or metadata.name")
-	saveSecrets := fs.Bool("save-secrets", false, "store secrets in Google Secret Manager (requires --project and --region)")
-	project := fs.String("project", "", "Google Cloud project to store the secrets in")
-	region := fs.String("region", "", "region the service runs in; secrets are replicated to it")
 	output := fs.String("output", "yaml", "output format: yaml or json")
 	if err := parse(fs, args); err != nil {
 		return err
@@ -149,12 +137,6 @@ which is required for a manifest that is deployed.`, stderr)
 	}
 	if *output != "yaml" && *output != "json" {
 		return usageErrorf("generate: --output must be yaml or json, got %q", *output)
-	}
-	if *saveSecrets && (*project == "" || *region == "") {
-		return usageErrorf("generate: --save-secrets requires --project and --region")
-	}
-	if !*saveSecrets && (*project != "" || *region != "") {
-		return usageErrorf("generate: --project and --region are only used with --save-secrets")
 	}
 
 	var workload score.Workload
@@ -171,21 +153,7 @@ which is required for a manifest that is deployed.`, stderr)
 		workload = cloudrun.WithServiceName(workload, *serviceName)
 	}
 
-	var saver cloudrun.SecretSaver
-	dryRun := &dryRunSaver{}
-	if *saveSecrets {
-		secrets := secretmanager.New(*project, *region)
-		defer func() {
-			if err := secrets.Close(); err != nil {
-				_, _ = fmt.Fprintf(stderr, "score-cloudrun: closing the secret manager client: %v\n", err)
-			}
-		}()
-		saver = secrets
-	} else {
-		saver = dryRun
-	}
-
-	manifests, err := cloudrun.NewGenerator(saver).Generate(ctx, &workload, substitutions)
+	manifests, err := cloudrun.NewGenerator().Generate(ctx, &workload, substitutions)
 	if err != nil {
 		return err
 	}
@@ -200,87 +168,7 @@ which is required for a manifest that is deployed.`, stderr)
 	if _, err := stdout.Write(manifest); err != nil {
 		return fmt.Errorf("writing the manifest: %w", err)
 	}
-	if len(dryRun.names) > 0 {
-		_, _ = fmt.Fprintf(stderr, "score-cloudrun: %d secret(s) not saved; pass --save-secrets before deploying this manifest\n", len(dryRun.names))
-	}
 	return nil
-}
-
-// dryRunSaver saves nothing. It references the latest version of each secret,
-// so the manifest is complete but deterministic and needs no Google credentials.
-type dryRunSaver struct {
-	names []string
-}
-
-func (d *dryRunSaver) SaveSecret(_ context.Context, _, name, _ string) (string, error) {
-	d.names = append(d.names, name)
-	return "latest", nil
-}
-
-func runDeleteUnusedSecrets(ctx context.Context, args []string, stderr io.Writer) error {
-	fs := newFlagSet("delete-unused-secrets", `Deletes the Google Secret Manager secrets, related to the service, but not referenced by its manifest anymore.
-May be used to clean unused secrets after a new version of the service manifest has been deployed.
-
-To delete all secrets of a service, for example after deleting the service, pass
---service and --all instead of --manifest.`, stderr)
-	manifestFile := fs.String("manifest", "", "deployed service manifest, YAML or JSON; its secrets are kept")
-	service := fs.String("service", "", "Cloud Run service name, with --all")
-	all := fs.Bool("all", false, "delete all secrets of --service")
-	project := fs.String("project", "", "Google Cloud project the secrets are in (required)")
-	if err := parse(fs, args); err != nil {
-		return err
-	}
-	if *project == "" {
-		return usageErrorf("delete-unused-secrets: --project is required")
-	}
-	switch {
-	case *manifestFile != "" && (*all || *service != ""):
-		return usageErrorf("delete-unused-secrets: --manifest cannot be combined with --service or --all")
-	case *manifestFile == "" && !*all:
-		return usageErrorf("delete-unused-secrets: pass --manifest, or --service and --all")
-	case *all && *service == "":
-		return usageErrorf("delete-unused-secrets: --all requires --service")
-	}
-
-	var keep []string
-	if *manifestFile != "" {
-		var err error
-		if *service, keep, err = readManifest(*manifestFile); err != nil {
-			return err
-		}
-	}
-
-	secrets := secretmanager.New(*project, "")
-	defer func() {
-		if err := secrets.Close(); err != nil {
-			_, _ = fmt.Fprintf(stderr, "score-cloudrun: closing the secret manager client: %v\n", err)
-		}
-	}()
-	return secrets.DeleteUnused(ctx, *service, keep)
-}
-
-// readManifest returns the service name and the secrets referenced by the service manifest at path.
-func readManifest(path string) (string, []string, error) {
-	var manifest struct {
-		Metadata struct {
-			Name string `json:"name"`
-		} `json:"metadata"`
-	}
-	if err := readFile(path, &manifest); err != nil {
-		return "", nil, err
-	}
-	if manifest.Metadata.Name == "" {
-		return "", nil, fmt.Errorf("%s: the manifest has no metadata.name", path)
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return "", nil, err
-	}
-	keep, err := cloudrun.ReferencedSecrets(raw)
-	if err != nil {
-		return "", nil, fmt.Errorf("%s: %w", path, err)
-	}
-	return manifest.Metadata.Name, keep, nil
 }
 
 // readFile decodes the YAML or JSON file at path into out.

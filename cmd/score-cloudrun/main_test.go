@@ -45,8 +45,8 @@ const substitutionsYAML = `resources.db.host:
   value: 10.0.0.5
 resources.db.password:
   secret:
-    type: direct
-    value: s3cr3t
+    type: gcpsm
+    ref: projects/my-project/secrets/db-password/versions/2
 `
 
 // writeFile writes content in a temporary directory, converted from YAML
@@ -103,27 +103,15 @@ func TestGenerate(t *testing.T) {
 			require.Len(t, env, 2)
 			assert.Equal(t, "10.0.0.5", env[0].Value)
 			require.NotNil(t, env[1].ValueFrom)
-			assert.Equal(t, "latest", env[1].ValueFrom.SecretKeyRef.Key, "a dry run references the latest version")
-			assert.Contains(t, stderr, "1 secret(s) not saved")
+			assert.Equal(t, "projects/my-project/secrets/db-password", env[1].ValueFrom.SecretKeyRef.Name)
+			assert.Equal(t, "2", env[1].ValueFrom.SecretKeyRef.Key)
+			assert.Empty(t, stderr)
 		})
 	}
 }
 
-func TestGenerateWithoutSecretsPrintsNoWarning(t *testing.T) {
-	code, _, stderr := runArgs(t, "generate", "--file", writeFile(t, "score.yaml", `apiVersion: score.dev/v1b1
-metadata:
-  name: hello-world
-containers:
-  main:
-    image: busybox:latest
-`, false))
-	require.Equal(t, 0, code, stderr)
-	assert.Empty(t, stderr)
-}
-
 func TestUsageErrors(t *testing.T) {
 	workload := writeFile(t, "score.yaml", workloadYAML, false)
-	manifest := writeFile(t, "service.json", `metadata: {name: hello-world}`, true)
 
 	testCases := []struct {
 		name    string
@@ -136,14 +124,6 @@ func TestUsageErrors(t *testing.T) {
 		{name: "positional arguments", args: []string{"generate", "--file", workload, "extra"}, wantErr: "unexpected arguments: extra"},
 		{name: "generate without file", args: []string{"generate"}, wantErr: "--file is required"},
 		{name: "unknown output format", args: []string{"generate", "--file", workload, "--output", "toml"}, wantErr: `--output must be yaml or json, got "toml"`},
-		{name: "save secrets without project", args: []string{"generate", "--file", workload, "--save-secrets", "--region", "europe-west1"}, wantErr: "--save-secrets requires --project and --region"},
-		{name: "save secrets without region", args: []string{"generate", "--file", workload, "--save-secrets", "--project", "p"}, wantErr: "--save-secrets requires --project and --region"},
-		{name: "project without save secrets", args: []string{"generate", "--file", workload, "--project", "p"}, wantErr: "only used with --save-secrets"},
-		{name: "delete without project", args: []string{"delete-unused-secrets", "--manifest", manifest}, wantErr: "--project is required"},
-		{name: "delete without manifest or all", args: []string{"delete-unused-secrets", "--project", "p", "--service", "s"}, wantErr: "pass --manifest, or --service and --all"},
-		{name: "delete with manifest and all", args: []string{"delete-unused-secrets", "--project", "p", "--manifest", manifest, "--all"}, wantErr: "cannot be combined"},
-		{name: "delete with manifest and service", args: []string{"delete-unused-secrets", "--project", "p", "--manifest", manifest, "--service", "s"}, wantErr: "cannot be combined"},
-		{name: "delete all without service", args: []string{"delete-unused-secrets", "--project", "p", "--all"}, wantErr: "--all requires --service"},
 	}
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,14 +157,12 @@ func TestErrors(t *testing.T) {
 			wantErr: "a Cloud Run service needs at least one container",
 		},
 		{
-			name:    "manifest without a name",
-			args:    []string{"delete-unused-secrets", "--project", "p", "--manifest", writeFile(t, "service.yaml", "apiVersion: serving.knative.dev/v1\nkind: Service\n", false)},
-			wantErr: "the manifest has no metadata.name",
-		},
-		{
-			name:    "score file instead of a manifest",
-			args:    []string{"delete-unused-secrets", "--project", "p", "--manifest", writeFile(t, "score.yaml", workloadYAML, false)},
-			wantErr: "score.yaml: not a Cloud Run service manifest",
+			name: "direct secret",
+			args: []string{"generate",
+				"--file", writeFile(t, "score.yaml", workloadYAML, false),
+				"--substitutions", writeFile(t, "subs.yaml", "resources.db.host: {value: h}\nresources.db.password: {secret: {type: direct, value: s3cr3t}}\n", false),
+			},
+			wantErr: `unsupported secret type "direct"`,
 		},
 	}
 	for _, tc := range testCases {
@@ -198,7 +176,7 @@ func TestErrors(t *testing.T) {
 }
 
 func TestHelp(t *testing.T) {
-	for _, args := range [][]string{{"--help"}, {"help"}, {"generate", "--help"}, {"delete-unused-secrets", "-h"}} {
+	for _, args := range [][]string{{"--help"}, {"help"}, {"generate", "--help"}, {"generate", "-h"}} {
 		code, _, _ := runArgs(t, args...)
 		assert.Equal(t, 0, code, args)
 	}
